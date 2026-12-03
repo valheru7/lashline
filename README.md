@@ -90,6 +90,7 @@ asks you to allow its system extension in **System Settings → Privacy & Securi
 | Lash length / thickness | Lash size, from 50% to 200% of the standard lash. Greyed out with lashes off. |
 | Eye color | Colored contacts: tints each iris, keeping its own light and dark and leaving the pupil dark. Off by default. |
 | Iris color / intensity / glow | The tint's color and strength, and an optional soft glow over and around the iris. Greyed out with eye color off. |
+| Glasses mode | For wearing glasses: a thicker liner and a darker wing that read through lenses. The liner follows the tracked lid instead of looking for your lash line, which glare on the lenses can throw off. |
 
 Sizes are relative to your eyes, so the look stays the same as you lean in or out.
 
@@ -103,6 +104,10 @@ Sizes are relative to your eyes, so the look stays the same as you lean in or ou
 3. The upper-lid points become a smooth curve, and the liner is a band along it: thin at the
    inner corner, thicker at the outer corner, with a wing. It's drawn on the GPU with soft,
    faded edges.
+
+When you turn your head too far for the tracker to follow (past about 45 degrees), the liner
+fades out over a quarter of a second instead of vanishing, and fades back in when it finds
+your face again.
 
 The face tracking takes about 3 ms per frame on a laptop CPU, and the filter never makes
 OBS's render thread wait for it.
@@ -126,6 +131,9 @@ The ONNX Runtime release is downloaded during configuration.
 - `track-video` prints the tracked points for each frame, unsmoothed unless you give it the
   frame rate. Compare them with `prototype/compare_tracker.py`.
 - `render-video` draws the liner with a software renderer.
+
+It also builds `shape-test` and `tracker-test`, checks on made-up faces and images that need
+no models; `ctest --test-dir build-tests` runs them.
 
 `prototype/` is the Python version that was used to design the look.
 

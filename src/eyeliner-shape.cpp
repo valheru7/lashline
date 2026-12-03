@@ -59,6 +59,12 @@ constexpr float LASH_SIDE_SOFTNESS = 0.035f;
 // this much of the lid rather than starting at a hard tip.
 constexpr float INNER_CORNER_FADE = 0.18f;
 constexpr float PI = 3.14159265f;
+// Glasses mode (see Look::glasses). Lenses make the eyes look smaller and wash out the lid
+// under glare, so the liner is drawn this much thicker, and the wing is drawn a second time
+// over itself at this much of the liner's opacity, which darkens it without changing its color
+// (at the default 85% opacity, the wing comes out about 93% opaque).
+constexpr float GLASSES_THICKNESS = 1.4f;
+constexpr float GLASSES_WING_BOOST = 0.6f;
 // When the head turns, the far eye looks narrower than the near one, and once it's partly
 // behind the nose its mesh points are guesses: lashes drawn there land on the nose. So the
 // far eye's lashes fade out as its width drops from FADE_START to FADE_END of the near eye's,
@@ -296,7 +302,39 @@ void add_stroke(const std::vector<Section> &sections, float feather, float low_f
 	}
 }
 
+// The wing's sections, from its base at the outer corner to its tip; none with no wing.
 // `wing_scale` shrinks the wing from its full length (1) to nothing (0).
+std::vector<Section> wing_sections(const LidCurve &lid, const Look &look, float wing_scale)
+{
+	std::vector<Section> sections;
+	float wing_length = look.wing_length * wing_scale;
+	if (!(wing_length > 0))
+		return sections;
+
+	// The wing points up from the eye's own line (inner corner to outer corner) and tapers
+	// to a point. Measuring the lift from the lid's direction instead aims it down, since
+	// the lid already curves down into the outer corner.
+	Point direction = turn(lid.axis, lid.axis_up, look.wing_lift_degrees * PI / 180);
+	Point corner = lid.points.back();
+	Point tip = corner + direction * (wing_length * lid.eye_width);
+	// The wing's base spans across the wing, not across the lid, so the wing keeps its
+	// width however far it turns from the lid. The gap between the lid's last section and
+	// this one fills in as the wedge at the corner.
+	Point across{-direction.y, direction.x};
+	if (dot(across, lid.axis_up) < 0)
+		across = across * -1;
+	// The base narrows with the wing too, so a shrinking wing doesn't leave a full-size
+	// wedge at the corner that then vanishes all at once.
+	Section base{corner - across * (BELOW_LASH_LINE * lid.eye_width),
+		     corner + across * (look.outer_thickness * wing_scale * lid.eye_width)};
+	for (int i = 0; i <= WING_SAMPLES; i++) {
+		float t = float(i) / WING_SAMPLES;
+		sections.push_back({lerp(base.low, tip, t), lerp(base.high, tip, t)});
+	}
+	return sections;
+}
+
+// The liner along the lid, then its wing. `wing_scale` is as for wing_sections().
 std::vector<Section> liner_sections(const LidCurve &lid, const Look &look, float wing_scale)
 {
 	std::vector<Section> sections;
@@ -312,29 +350,8 @@ std::vector<Section> liner_sections(const LidCurve &lid, const Look &look, float
 				    fade(t, INNER_CORNER_FADE, 0.0f)});
 	}
 
-	float wing_length = look.wing_length * wing_scale;
-	if (wing_length > 0) {
-		// The wing points up from the eye's own line (inner corner to outer corner) and tapers
-		// to a point. Measuring the lift from the lid's direction instead aims it down, since
-		// the lid already curves down into the outer corner.
-		Point direction = turn(lid.axis, lid.axis_up, look.wing_lift_degrees * PI / 180);
-		Point corner = lid.points.back();
-		Point tip = corner + direction * (wing_length * lid.eye_width);
-		// The wing's base spans across the wing, not across the lid, so the wing keeps its
-		// width however far it turns from the lid. The gap between the lid's last section and
-		// this one fills in as the wedge at the corner.
-		Point across{-direction.y, direction.x};
-		if (dot(across, lid.axis_up) < 0)
-			across = across * -1;
-		// The base narrows with the wing too, so a shrinking wing doesn't leave a full-size
-		// wedge at the corner that then vanishes all at once.
-		Section base{corner - across * (BELOW_LASH_LINE * lid.eye_width),
-			     corner + across * (look.outer_thickness * wing_scale * lid.eye_width)};
-		for (int i = 0; i <= WING_SAMPLES; i++) {
-			float t = float(i) / WING_SAMPLES;
-			sections.push_back({lerp(base.low, tip, t), lerp(base.high, tip, t)});
-		}
-	}
+	std::vector<Section> wing = wing_sections(lid, look, wing_scale);
+	sections.insert(sections.end(), wing.begin(), wing.end());
 	return sections;
 }
 
@@ -578,8 +595,19 @@ void add_iris(const FaceMesh &face, const std::array<int, 5> &indices, const std
 
 } // namespace
 
-std::vector<Vertex> eyeliner_triangles(const FaceMesh &face, const Look &look)
+Look look_for_glasses(const Look &look)
 {
+	Look adjusted = look;
+	if (look.glasses) {
+		adjusted.inner_thickness *= GLASSES_THICKNESS;
+		adjusted.outer_thickness *= GLASSES_THICKNESS;
+	}
+	return adjusted;
+}
+
+std::vector<Vertex> eyeliner_triangles(const FaceMesh &face, const Look &chosen_look)
+{
+	const Look look = look_for_glasses(chosen_look);
 	const std::array<LidCurve, 2> lids{lid_curve(face, RIGHT_UPPER_LID), lid_curve(face, LEFT_UPPER_LID)};
 	const float widest = std::max(lids[0].eye_width, lids[1].eye_width);
 	const NoseLine nose(face);
@@ -594,9 +622,15 @@ std::vector<Vertex> eyeliner_triangles(const FaceMesh &face, const Look &look)
 		// The lashes, which stick out furthest, fade first, then the liner.
 		const EyeVisibility eye = eye_visibility(face, lid, left_eye, widest, nose);
 		float wing_scale = fade(eye.openness, WING_OPEN_FADE_START, WING_OPEN_FADE_END);
-		if (float opacity = liner_opacity(eye); opacity > 0)
+		if (float opacity = liner_opacity(eye); opacity > 0) {
 			add_stroke(liner_sections(lid, look, wing_scale), feather,
 				   feather + LASH_SIDE_SOFTNESS * lid.eye_width, opacity, triangles);
+			// Glasses: the wing again over itself, so it builds up darker in the liner's own
+			// color.
+			std::vector<Section> wing = wing_sections(lid, look, wing_scale);
+			if (look.glasses && !wing.empty())
+				add_stroke(wing, feather, feather, opacity * GLASSES_WING_BOOST, triangles);
+		}
 		float lash_opacity = fade(eye.width_ratio, LASH_FADE_START, LASH_FADE_END) *
 				     fade(eye.corner_clearance, LASH_CORNER_FADE_START, LASH_CORNER_FADE_END) *
 				     fade(eye.openness, LASH_OPEN_FADE_START, LASH_OPEN_FADE_END);

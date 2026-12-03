@@ -6,6 +6,7 @@
 //
 // LASHLINE_EYE_COLOR=R,G,B turns on the colored contacts in that color, with
 // LASHLINE_EYE_COLOR_INTENSITY and LASHLINE_EYE_GLOW (0 to 1) to change them.
+// LASHLINE_GLASSES=1 turns on glasses mode.
 
 #include "eyeliner-shape.hpp"
 
@@ -28,7 +29,7 @@ constexpr double FRAMES_PER_SECOND = 60;
 
 // Blends one triangle over the image, interpolating alpha across it like the GPU does.
 void fill_triangle(std::vector<uint8_t> &image, int width, int height, const Vertex &a, const Vertex &b,
-		   const Vertex &c)
+		   const Vertex &c, float opacity)
 {
 	float area = (b.position.x - a.position.x) * (c.position.y - a.position.y) -
 		     (c.position.x - a.position.x) * (b.position.y - a.position.y);
@@ -50,7 +51,7 @@ void fill_triangle(std::vector<uint8_t> &image, int width, int height, const Ver
 			float wc = 1 - wa - wb;
 			if (wa < 0 || wb < 0 || wc < 0)
 				continue;
-			float alpha = (wa * a.alpha + wb * b.alpha + wc * c.alpha) * OPACITY;
+			float alpha = (wa * a.alpha + wb * b.alpha + wc * c.alpha) * opacity;
 			uint8_t *pixel = &image[(size_t(y) * width + x) * 4];
 			for (int channel = 0; channel < 3; channel++)
 				pixel[channel] =
@@ -189,6 +190,9 @@ int main(int argc, char **argv)
 	tracker.set_lid_snapping(std::getenv("LASHLINE_NO_LID_SNAP") == nullptr);
 	Look look;
 	look.lashes = argc > 5 && std::strcmp(argv[5], "lashes") == 0;
+	look.glasses = std::getenv("LASHLINE_GLASSES") != nullptr;
+	if (!lid_snapping_for(look))
+		tracker.set_lid_snapping(false);
 	if (argc > 6)
 		std::sscanf(argv[6], "%f,%f,%f", &COLOR[0], &COLOR[1], &COLOR[2]);
 	Color eye_color{};
@@ -206,10 +210,18 @@ int main(int argc, char **argv)
 	int frames = 0;
 	for (int index = 0; std::fread(frame.data(), 1, frame.size(), stdin) == frame.size(); index++) {
 		frames++;
-		if (auto face = tracker.track({frame.data(), width, height, width * 4}, index / FRAMES_PER_SECOND)) {
+		std::vector<TrackedFace> faces =
+			tracker.track_faces({frame.data(), width, height, width * 4}, 1, index / FRAMES_PER_SECOND);
+		if (!faces.empty()) {
+			const FaceMesh &face = faces.front().points;
+			const float visibility = faces.front().visibility;
 			// The irises go first, so the liner draws over any glow on the lid.
 			auto start = std::chrono::steady_clock::now();
-			std::vector<IrisVertex> iris = iris_triangles(*face, look);
+			std::vector<IrisVertex> iris = iris_triangles(face, look);
+			for (IrisVertex &vertex : iris) {
+				vertex.tint *= visibility;
+				vertex.glow *= visibility;
+			}
 			iris_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 			original = frame;
 			for (IrisPass pass : {IrisPass::Tint, IrisPass::Glow})
@@ -217,9 +229,10 @@ int main(int argc, char **argv)
 					fill_iris_triangle(frame, original, width, height, iris[i], iris[i + 1],
 							   iris[i + 2], eye_color, pass);
 
-			std::vector<Vertex> triangles = eyeliner_triangles(*face, look);
+			std::vector<Vertex> triangles = eyeliner_triangles(face, look);
 			for (size_t i = 0; i + 2 < triangles.size(); i += 3)
-				fill_triangle(frame, width, height, triangles[i], triangles[i + 1], triangles[i + 2]);
+				fill_triangle(frame, width, height, triangles[i], triangles[i + 1], triangles[i + 2],
+					      OPACITY * visibility);
 		}
 		std::fwrite(frame.data(), 1, frame.size(), stdout);
 	}

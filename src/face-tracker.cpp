@@ -19,7 +19,6 @@ constexpr float MIN_DETECTION_SCORE = 0.5f;
 // at all (around 0.5 to 0.75 in testing, where real faces scored 0.85 and up), so there it has
 // to be surer.
 constexpr float MIN_TURNED_DETECTION_SCORE = 0.8f;
-constexpr float MIN_FACE_PRESENCE = 0.5f;
 // The region fed to the landmark model is this much larger than the face.
 constexpr float ROI_SCALE = 1.5f;
 constexpr float QUARTER_TURN = 1.5707963f; // radians
@@ -59,9 +58,22 @@ constexpr float SNAP_STRIP = 0.04f;
 // Darker spots further from the model's guess must be darker by this much (0..255 brightness at
 // the edge of the range), so the iris or a crease far off doesn't win over the lash line.
 constexpr float SNAP_DISTANCE_COST = 25.0f;
-// A lid with less contrast than this (darkest against brightest along the search) has no clear
-// lash line to snap to, so it's left as it is.
+// A point with less contrast than this (darkest against brightest along the search) has no
+// clear lash line to snap to, so it goes along with its neighbours; a lid with hardly any such
+// points is left as it is.
 constexpr float SNAP_MIN_CONTRAST = 20.0f;
+// Glasses: light reflected off a lens shows as a near-white patch, and next to it the frame's
+// dark rim or the patch's own edge can look like the lash line, so points snapped there kinked
+// the liner. A pixel whose darkest channel is at least this bright (0..255) is near-white,
+// which skin and lashes aren't (under about 140 on stream footage, where lens glare was 170 to
+// 230), and a point with one in its search isn't snapped on its own but goes along with its
+// neighbours.
+constexpr float GLARE_MIN_CHANNEL = 165.0f;
+// A snapped point may move at most this far from a smooth curve through all of them, so one
+// point caught on something else (the rim of a pair of glasses, the iris, a stray lash) can't
+// kink the line. Small: on stream footage the eyes are only about 20 pixels wide, and the
+// curve alone already follows the lash line; more let the glasses' kinks back in.
+constexpr float SNAP_FIT_TOLERANCE = 0.005f;
 
 // A 2x3 transform: x' = a*x + b*y + c, y' = d*x + e*y + f.
 struct Affine {
@@ -170,6 +182,81 @@ std::optional<float> brightness(const ImageView &image, Point at)
 	return total;
 }
 
+// Whether the pixel at a point is near-white (see GLARE_MIN_CHANNEL). Outside the image isn't.
+bool is_glare(const ImageView &image, Point at)
+{
+	int x = int(std::lround(at.x)), y = int(std::lround(at.y));
+	if (x < 0 || y < 0 || x >= image.width || y >= image.height)
+		return false;
+	const uint8_t *pixel = image.pixels + size_t(y) * image.stride + size_t(x) * 4;
+	return std::min({pixel[0], pixel[1], pixel[2]}) >= GLARE_MIN_CHANNEL;
+}
+
+// A smooth curve through a lid's snap offsets, as a function of how far along the lid each
+// point is (0 at the inner corner, 1 at the outer). It's t(1 - t)(a + b t): nothing at the
+// corners, which stay put, a bump between them that can lean toward either end. Fitted by
+// least squares to the points marked `sure`; nothing when fewer than three are.
+std::optional<std::array<float, 7>> smooth_offsets(const std::array<float, 7> &along,
+						   const std::array<float, 7> &offsets, const std::array<bool, 7> &sure)
+{
+	// The normal equations of the fit, for the two shapes t(1 - t) and t^2 (1 - t).
+	double aa = 0, ab = 0, bb = 0, ay = 0, by = 0;
+	int count = 0;
+	for (size_t i = 0; i < offsets.size(); i++) {
+		if (!sure[i])
+			continue;
+		double t = along[i], first = t * (1 - t), second = t * first;
+		aa += first * first;
+		ab += first * second;
+		bb += second * second;
+		ay += first * offsets[i];
+		by += second * offsets[i];
+		count++;
+	}
+	double determinant = aa * bb - ab * ab;
+	if (count < 3 || !(std::abs(determinant) > 1e-12))
+		return std::nullopt;
+	double a = (ay * bb - by * ab) / determinant, b = (by * aa - ay * ab) / determinant;
+
+	std::array<float, 7> curve{};
+	for (size_t i = 0; i < curve.size(); i++) {
+		double t = along[i];
+		curve[i] = float(t * (1 - t) * (a + b * t));
+	}
+	return curve;
+}
+
+// Fills in the offsets of the points that aren't `sure` along a straight line between the
+// nearest sure points either side (or the eye's corner, which stays put, where there's none).
+// Not from the smooth curve: where it has no points to follow, such as under glare across the
+// middle of the lid, it can swing well past its neighbours.
+void fill_in_unsure(const std::array<float, 7> &along, std::array<float, 7> &offsets, const std::array<bool, 7> &sure)
+{
+	for (size_t i = 0; i < offsets.size(); i++) {
+		if (sure[i])
+			continue;
+		float before_along = 0, before_offset = 0; // the inner corner
+		for (size_t j = i; j-- > 0;)
+			if (sure[j]) {
+				before_along = along[j];
+				before_offset = offsets[j];
+				break;
+			}
+		float after_along = 1, after_offset = 0; // the outer corner
+		for (size_t j = i + 1; j < offsets.size(); j++)
+			if (sure[j]) {
+				after_along = along[j];
+				after_offset = offsets[j];
+				break;
+			}
+		float span = after_along - before_along;
+		float t = span > 0 ? std::clamp((along[i] - before_along) / span, 0.0f, 1.0f) : 0.5f;
+		offsets[i] = before_offset + (after_offset - before_offset) * t;
+	}
+}
+
+} // namespace
+
 // Moves each eye's upper-lid points onto the darkest line near them (see SNAP_RANGE).
 void snap_upper_lids(FaceMesh &points, const ImageView &image)
 {
@@ -188,9 +275,13 @@ void snap_upper_lids(FaceMesh &points, const ImageView &image)
 		float range = SNAP_RANGE * eye_width, half_strip = SNAP_STRIP * eye_width / 2;
 		int steps = std::max(4, int(range * 2)); // about half-pixel steps
 		std::array<float, 7> offsets{};
+		std::array<float, 7> place{}; // how far along the lid, 0 at the inner corner and 1 at the outer
+		std::array<bool, 7> sure{};   // found a clear lash line, with no glare in the way
 		for (size_t i = 0; i < offsets.size(); i++) {
 			Point point = points[(*lids[eye])[i]];
+			place[i] = ((point.x - inner.x) * along.x + (point.y - inner.y) * along.y) / eye_width;
 			float best_score = INFINITY, darkest = INFINITY, brightest = -INFINITY;
+			bool glare = false;
 			for (int step = -steps; step <= steps; step++) {
 				float offset = range * step / steps;
 				float total = 0;
@@ -202,6 +293,7 @@ void snap_upper_lids(FaceMesh &points, const ImageView &image)
 						total += *value;
 						samples++;
 					}
+					glare = glare || is_glare(image, at);
 				}
 				if (samples == 0)
 					continue;
@@ -217,6 +309,8 @@ void snap_upper_lids(FaceMesh &points, const ImageView &image)
 			}
 			if (brightest - darkest < SNAP_MIN_CONTRAST)
 				offsets[i] = 0;
+			else
+				sure[i] = !glare;
 		}
 
 		// One point snapping onto something else (a stray lash, the iris) would kink the line,
@@ -228,6 +322,18 @@ void snap_upper_lids(FaceMesh &points, const ImageView &image)
 			std::sort(nearby.begin(), nearby.end());
 			settled[i] = nearby[1];
 		}
+
+		// Then each sure point stays near a smooth curve through them all, and a point that isn't
+		// sure (glare in its search, or no clear lash line) goes along with its sure neighbours.
+		// Too few sure points and the lid isn't snapped at all.
+		std::optional<std::array<float, 7>> curve = smooth_offsets(place, settled, sure);
+		if (!curve)
+			continue;
+		const float tolerance = SNAP_FIT_TOLERANCE * eye_width;
+		for (size_t i = 0; i < settled.size(); i++)
+			if (sure[i])
+				settled[i] = std::clamp(settled[i], (*curve)[i] - tolerance, (*curve)[i] + tolerance);
+		fill_in_unsure(place, settled, sure);
 		for (size_t i = 0; i < settled.size(); i++) {
 			Point &point = points[(*lids[eye])[i]];
 			point.x += across.x * settled[i];
@@ -235,6 +341,8 @@ void snap_upper_lids(FaceMesh &points, const ImageView &image)
 		}
 	}
 }
+
+namespace {
 
 // The transform from image pixels to the detector's input: the frame letterboxed into the
 // square, keeping its aspect ratio, and turned `quarter_turns` quarter turns about its center.
@@ -324,6 +432,15 @@ std::optional<FaceMesh> FaceTracker::track(const ImageView &image, double time)
 
 std::vector<FaceMesh> FaceTracker::track_all(const ImageView &image, int max_faces, double time)
 {
+	std::vector<FaceMesh> found_points;
+	for (const TrackedFace &face : track_faces(image, max_faces, time))
+		if (face.found)
+			found_points.push_back(face.points);
+	return found_points;
+}
+
+std::vector<TrackedFace> FaceTracker::track_faces(const ImageView &image, int max_faces, double time)
+{
 	if (int(faces.size()) > max_faces)
 		faces.resize(size_t(max_faces));
 
@@ -344,25 +461,51 @@ std::vector<FaceMesh> FaceTracker::track_all(const ImageView &image, int max_fac
 		}
 	}
 
-	std::vector<FaceMesh> found_points;
+	std::vector<TrackedFace> tracked;
 	std::vector<FollowedFace> followed;
 	for (FollowedFace &face : faces) {
-		std::optional<FaceMesh> points = landmarks(image, face.region);
-		if (!points)
-			continue; // lost this one, and its smoothing with it
+		Landmarks found = landmarks(image, face.region);
+		if (!face.presence.update(found.presence, time))
+			continue; // gone, and its smoothing with it
+		if (!face.presence.found) {
+			// Lost for now: hold its last points while they fade, and look in the same region
+			// next frame.
+			tracked.push_back({face.shown, face.presence.visibility, false});
+			followed.push_back(std::move(face));
+			continue;
+		}
+
 		// The next region comes from the points as the model gave them, as in MediaPipe.
-		Region next = region_from_landmarks(*points);
+		Region next = region_from_landmarks(found.points);
 		// Two regions can drift onto the same face; keep the first.
 		if (already_followed(followed, next))
 			continue;
 		face.region = next;
 		if (lid_snapping)
-			snap_upper_lids(*points, image);
-		found_points.push_back(smoothing ? face.smooth(*points, next.size / ROI_SCALE, time) : *points);
+			snap_upper_lids(found.points, image);
+		face.shown = smoothing ? face.smooth(found.points, next.size / ROI_SCALE, time) : found.points;
+		tracked.push_back({face.shown, face.presence.visibility, true});
 		followed.push_back(std::move(face));
 	}
 	faces = std::move(followed);
-	return found_points;
+	return tracked;
+}
+
+bool FacePresence::update(float presence, double time)
+{
+	found = presence >= (found ? KEEP_SCORE : FIND_SCORE);
+
+	double seconds = 0; // a new face starts at 0 and takes its first step on the next frame
+	if (last_time) {
+		seconds = time - *last_time;
+		if (!(seconds > 0))
+			seconds = UNTIMED_FRAME_SECONDS;
+	}
+	last_time = time;
+	float step = float(seconds / FADE_SECONDS);
+	visibility = std::clamp(visibility + (found ? step : -step), 0.0f, 1.0f);
+	// A face never found at all has nothing to hold, and its visibility is still 0.
+	return found || visibility > 0;
 }
 
 FaceMesh FaceTracker::FollowedFace::smooth(const FaceMesh &points, float face_size, double time)
@@ -450,7 +593,7 @@ std::vector<FaceTracker::Detection> FaceTracker::detect_turned(const ImageView &
 	return found;
 }
 
-std::optional<FaceMesh> FaceTracker::landmarks(const ImageView &image, const Region &face)
+FaceTracker::Landmarks FaceTracker::landmarks(const ImageView &image, const Region &face)
 {
 	Affine to_image = region_to_image(face, LANDMARK_SIZE);
 	sample_into(image, to_image, LANDMARK_SIZE, 0.0f, 1.0f, landmark_input);
@@ -459,14 +602,12 @@ std::optional<FaceMesh> FaceTracker::landmarks(const ImageView &image, const Reg
 	const char *output_names[] = {"Identity", "Identity_1"};
 	Ort::Value input = tensor_for(landmark_input, LANDMARK_SIZE);
 	auto outputs = landmarker.Run(Ort::RunOptions{nullptr}, input_names, &input, 1, output_names, 2);
-	if (sigmoid(outputs[1].GetTensorData<float>()[0]) < MIN_FACE_PRESENCE)
-		return std::nullopt;
-
+	Landmarks found;
+	found.presence = sigmoid(outputs[1].GetTensorData<float>()[0]);
 	const float *crop_points = outputs[0].GetTensorData<float>(); // x, y, z per point
-	FaceMesh points;
 	for (int i = 0; i < FACE_MESH_POINT_COUNT; i++)
-		points[i] = to_image.apply({crop_points[i * 3], crop_points[i * 3 + 1]});
-	return points;
+		found.points[i] = to_image.apply({crop_points[i * 3], crop_points[i * 3 + 1]});
+	return found;
 }
 
 } // namespace eyeliner

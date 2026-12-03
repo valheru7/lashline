@@ -321,6 +321,90 @@ void glow_reaches_just_past_the_iris()
 	check(CORNER_Y - highest < LID_ARCH + 0.15f * EYE_WIDTH, "the glow stays near the lid line");
 }
 
+// The right eye's liner (no lashes): the first half of the triangles, as the face is the same
+// on both sides.
+std::vector<Vertex> right_eye_liner(const FaceMesh &face, Look look)
+{
+	look.lashes = false;
+	std::vector<Vertex> both = eyeliner_triangles(face, look);
+	return {both.begin(), both.begin() + both.size() / 2};
+}
+
+// How far the liner reaches above the lid's middle, which arches LID_ARCH above the corners.
+float thickness_at_middle(const std::vector<Vertex> &triangles)
+{
+	constexpr float lid_middle_x = 10000 - 1000 - EYE_WIDTH / 2; // the right eye's middle
+	float highest = CORNER_Y;
+	for (const Vertex &vertex : triangles)
+		if (std::abs(vertex.position.x - lid_middle_x) < 0.02f * EYE_WIDTH && vertex.alpha > 0.5f)
+			highest = std::min(highest, vertex.position.y);
+	return CORNER_Y - LID_ARCH - highest;
+}
+
+// How opaque the liner is at the wing's middle with the filter's default 85% opacity, blending
+// the strokes drawn there over each other the way the GPU does.
+float wing_coverage(const std::vector<Vertex> &triangles, const Look &look)
+{
+	constexpr float opacity = 0.85f;
+	// The wing's middle: past the outer corner, up at the wing's angle. The right eye's outer
+	// corner is the one further from the face's middle.
+	const Point corner{10000 - 1000 - EYE_WIDTH, CORNER_Y};
+	const float angle = look.wing_lift_degrees * 3.14159265f / 180;
+	const float half = look.wing_length * EYE_WIDTH / 2;
+	const Point spot{corner.x - half * std::cos(angle), corner.y - half * std::sin(angle)};
+	float clear = 1; // how much of what's beneath still shows
+	for (size_t i = 0; i + 2 < triangles.size(); i += 3) {
+		const Vertex &a = triangles[i], &b = triangles[i + 1], &c = triangles[i + 2];
+		float area = (b.position.x - a.position.x) * (c.position.y - a.position.y) -
+			     (c.position.x - a.position.x) * (b.position.y - a.position.y);
+		if (std::abs(area) < 1e-6f)
+			continue;
+		float wa = ((b.position.x - spot.x) * (c.position.y - spot.y) -
+			    (c.position.x - spot.x) * (b.position.y - spot.y)) /
+			   area;
+		float wb = ((c.position.x - spot.x) * (a.position.y - spot.y) -
+			    (a.position.x - spot.x) * (c.position.y - spot.y)) /
+			   area;
+		float wc = 1 - wa - wb;
+		if (wa < 0 || wb < 0 || wc < 0)
+			continue;
+		clear *= 1 - (wa * a.alpha + wb * b.alpha + wc * c.alpha) * opacity;
+	}
+	return 1 - clear;
+}
+
+void glasses_mode_draws_a_thicker_liner_and_darker_wing()
+{
+	const FaceMesh face = straight_on_face();
+	Look plain;
+	plain.softness = 0;
+	Look glasses = plain;
+	glasses.glasses = true;
+
+	check(lid_snapping_for(plain), "lid snapping is on without glasses mode");
+	check(!lid_snapping_for(glasses), "glasses mode turns lid snapping off");
+
+	const Look drawn = look_for_glasses(glasses);
+	check(drawn.outer_thickness > 1.3f * plain.outer_thickness &&
+		      drawn.outer_thickness < 1.5f * plain.outer_thickness,
+	      "glasses mode draws the outer corner 1.3 to 1.5 times as thick");
+	check(near(drawn.inner_thickness / plain.inner_thickness, drawn.outer_thickness / plain.outer_thickness,
+		   0.001f),
+	      "glasses mode thickens the inner corner by the same amount");
+	check(near(look_for_glasses(plain).outer_thickness, plain.outer_thickness, 0.0f),
+	      "without glasses mode the look is drawn as chosen");
+
+	const float plain_thickness = thickness_at_middle(right_eye_liner(face, plain));
+	const float glasses_thickness = thickness_at_middle(right_eye_liner(face, glasses));
+	check(plain_thickness > 0, "the made-up face has a liner");
+	check(glasses_thickness > 1.2f * plain_thickness, "glasses mode's liner is thicker on the lid");
+
+	const float plain_wing = wing_coverage(right_eye_liner(face, plain), plain);
+	const float glasses_wing = wing_coverage(right_eye_liner(face, glasses), glasses);
+	check(near(plain_wing, 0.85f, 0.01f), "without glasses mode the wing is as opaque as the liner");
+	check(glasses_wing > plain_wing + 0.05f && glasses_wing < 1, "glasses mode's wing is more opaque");
+}
+
 } // namespace
 
 int main()
@@ -332,6 +416,7 @@ int main()
 	the_tint_stays_between_the_lids();
 	the_tint_fades_as_the_eye_closes();
 	glow_reaches_just_past_the_iris();
+	glasses_mode_draws_a_thicker_liner_and_darker_wing();
 	if (failures == 0)
 		std::printf("All shape checks passed.\n");
 	return failures == 0 ? 0 : 1;

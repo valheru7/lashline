@@ -5,7 +5,10 @@
 //   ffmpeg -i clip.mp4 -f rawvideo -pix_fmt rgba - | track-video WIDTH HEIGHT ORT_LIBRARY MODELS_DIR [FPS]
 //
 // The points come out unsmoothed, as the prototype's do, unless the video's frame rate is given:
-// then they're smoothed over time the way the plugin and the apps draw them.
+// then they're smoothed over time the way the plugin and the apps draw them. A face that's lost
+// and fading out prints its held points. LASHLINE_STATE_FILE=path also writes each frame's
+// face visibility and whether the face was found (1) or is fading out (0), as "visibility found",
+// or "none".
 
 #include "face-tracker.hpp"
 
@@ -35,22 +38,32 @@ int main(int argc, char **argv)
 	double frames_per_second = argc == 6 ? std::atof(argv[5]) : 0;
 	tracker.set_smoothing(frames_per_second > 0);
 
+	std::FILE *state = nullptr;
+	if (const char *path = std::getenv("LASHLINE_STATE_FILE"))
+		state = std::fopen(path, "w");
+
 	std::vector<uint8_t> frame(size_t(width) * height * 4);
 	double total_ms = 0;
 	int frames = 0;
 	while (std::fread(frame.data(), 1, frame.size(), stdin) == frame.size()) {
 		auto start = std::chrono::steady_clock::now();
 		double time = frames_per_second > 0 ? frames / frames_per_second : 0;
-		auto points = tracker.track({frame.data(), width, height, width * 4}, time);
+		std::vector<TrackedFace> faces = tracker.track_faces({frame.data(), width, height, width * 4}, 1, time);
 		total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		frames++;
-		if (!points) {
+		if (faces.empty()) {
 			std::printf("none\n");
+			if (state)
+				std::fprintf(state, "none\n");
 			continue;
 		}
-		for (Point p : *points)
+		for (Point p : faces.front().points)
 			std::printf("%.3f %.3f ", p.x, p.y);
 		std::printf("\n");
+		if (state)
+			std::fprintf(state, "%.3f %d\n", faces.front().visibility, faces.front().found ? 1 : 0);
 	}
+	if (state)
+		std::fclose(state);
 	std::cerr << frames << " frames, " << total_ms / frames << " ms per frame\n";
 }

@@ -29,7 +29,21 @@ struct Look {
 	bool eye_color = false;
 	float eye_color_intensity = 0.7f;
 	float eye_glow = 0.0f;
+	// Glasses mode: the liner is drawn thicker (the thicknesses above times a set amount) and
+	// its wing darker, so it still reads through lenses. The tracker's lid snapping should be
+	// off with it, since glare on the lenses throws the snapping off: see lid_snapping_for().
+	bool glasses = false;
 };
+
+// Whether the tracker should move the upper lids onto the lash line it sees
+// (FaceTracker::set_lid_snapping) for this look: yes, except in glasses mode.
+inline bool lid_snapping_for(const Look &look)
+{
+	return !look.glasses;
+}
+
+// The look as it's drawn: the same, except in glasses mode (see Look::glasses).
+Look look_for_glasses(const Look &look);
 
 struct Vertex {
 	Point position;

@@ -28,3 +28,10 @@ enable_testing()
 add_executable(shape-test shape-test.cpp ../src/eyeliner-shape.cpp)
 target_include_directories(shape-test PRIVATE ../src "${ONNXRUNTIME_DIR}/include")
 add_test(NAME shape COMMAND shape-test)
+
+# Checks of the tracker's lost-face fading and lid snapping on made-up scores and images; needs
+# no models (ONNX Runtime is only loaded when a tracker is made, which this never does).
+add_executable(tracker-test tracker-test.cpp ../src/face-tracker.cpp ../src/one-euro-filter.cpp ../src/onnx-runtime.cpp)
+target_include_directories(tracker-test PRIVATE ../src "${ONNXRUNTIME_DIR}/include")
+target_link_libraries(tracker-test PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME tracker COMMAND tracker-test)

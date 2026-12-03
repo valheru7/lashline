@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -72,10 +73,11 @@ constexpr const char *SETTING_EYE_COLOR = "eye_color";
 constexpr const char *SETTING_EYE_COLOR_TINT = "eye_color_tint";
 constexpr const char *SETTING_EYE_COLOR_INTENSITY = "eye_color_intensity";
 constexpr const char *SETTING_EYE_GLOW = "eye_glow";
+constexpr const char *SETTING_GLASSES = "glasses";
 
-// The points of a face, with the size of the frame they were found in.
-struct TrackedFace {
-	FaceMesh points;
+// A face's points and visibility, with the size of the frame they were found in.
+struct FaceInFrame {
+	TrackedFace face;
 	uint32_t frame_width;
 	uint32_t frame_height;
 };
@@ -83,7 +85,7 @@ struct TrackedFace {
 // What the tracker found in one frame. `frame_id` 0 means no frame has been tracked yet.
 struct TrackingResult {
 	uint64_t frame_id = 0;
-	std::optional<TrackedFace> face;
+	std::optional<FaceInFrame> face;
 };
 
 // Runs the face tracker on its own thread, one frame at a time, in the order they arrive.
@@ -117,6 +119,9 @@ public:
 		}
 		wake.notify_one();
 	}
+
+	// Takes effect from the next frame tracked.
+	void set_lid_snapping(bool enabled) { lid_snapping = enabled; }
 
 	// The result for `frame_id`, or if that frame wasn't tracked, for the newest frame before it.
 	TrackingResult result_for(uint64_t frame_id)
@@ -154,19 +159,21 @@ private:
 			if (!tracker)
 				continue;
 
-			std::optional<FaceMesh> points;
+			std::vector<TrackedFace> faces;
 			try {
-				points = tracker->track({frame.pixels.data(), int(frame.width), int(frame.height),
-							 int(frame.width * 4)},
-							frame.time);
+				tracker->set_lid_snapping(lid_snapping);
+				faces = tracker->track_faces({frame.pixels.data(), int(frame.width), int(frame.height),
+							      int(frame.width * 4)},
+							     1, frame.time);
 			} catch (const Ort::Exception &error) {
 				obs_log(LOG_ERROR, "Face tracking failed: %s", error.what());
 			}
 			std::lock_guard lock(mutex);
 			TrackingResult &slot = results[frame.id % RESULT_HISTORY];
 			slot.frame_id = frame.id;
-			slot.face = points ? std::optional(TrackedFace{*points, frame.width, frame.height})
-					   : std::nullopt;
+			slot.face = faces.empty()
+					    ? std::nullopt
+					    : std::optional(FaceInFrame{faces.front(), frame.width, frame.height});
 		}
 	}
 
@@ -203,6 +210,7 @@ private:
 	std::mutex mutex;
 	std::condition_variable wake;
 	bool stopping = false;
+	std::atomic<bool> lid_snapping = true;
 	std::deque<Frame> queue;
 	std::array<TrackingResult, RESULT_HISTORY> results;
 	std::thread thread; // last, so it starts after everything it uses exists
@@ -234,6 +242,7 @@ Settings read_settings(obs_data_t *data)
 	settings.look.eye_color = obs_data_get_bool(data, SETTING_EYE_COLOR);
 	settings.look.eye_color_intensity = float(obs_data_get_int(data, SETTING_EYE_COLOR_INTENSITY)) / 100;
 	settings.look.eye_glow = float(obs_data_get_int(data, SETTING_EYE_GLOW)) / 100;
+	settings.look.glasses = obs_data_get_bool(data, SETTING_GLASSES);
 	float opacity = float(obs_data_get_int(data, SETTING_OPACITY)) / 100;
 	set_color(&settings.color, uint32_t(obs_data_get_int(data, SETTING_COLOR)), opacity);
 	set_color(&settings.eye_color, uint32_t(obs_data_get_int(data, SETTING_EYE_COLOR_TINT)), 1.0f);
@@ -278,6 +287,7 @@ public:
 	{
 		std::lock_guard lock(settings_mutex);
 		settings = read_settings(data);
+		tracker.set_lid_snapping(lid_snapping_for(settings.look));
 	}
 
 	void render()
@@ -320,8 +330,11 @@ public:
 			std::lock_guard lock(settings_mutex);
 			current = settings;
 		}
+		// A face that's just been found or lost fades in or out (see TrackedFace::visibility).
+		const float visibility = result.face->face.visibility;
+		current.color.w *= visibility;
 		// The tracker saw a downscaled frame; bring its points up to the source's size.
-		FaceMesh points = result.face->points;
+		FaceMesh points = result.face->face.points;
 		float scale_x = float(width) / result.face->frame_width;
 		float scale_y = float(height) / result.face->frame_height;
 		for (Point &point : points) {
@@ -329,7 +342,7 @@ public:
 			point.y *= scale_y;
 		}
 		// The irises first, so the liner draws over any glow on the lid.
-		draw_irises(points, current, texture, width, height);
+		draw_irises(points, current, visibility, texture, width, height);
 		draw_liner(points, current);
 	}
 
@@ -455,8 +468,8 @@ private:
 
 	// The colored contacts: tints each iris, reading the colors from `frame` (the texture just
 	// drawn), then screens the glow over it. See data/effects/iris.effect.
-	void draw_irises(const FaceMesh &points, const Settings &current, gs_texture_t *frame, uint32_t width,
-			 uint32_t height)
+	void draw_irises(const FaceMesh &points, const Settings &current, float visibility, gs_texture_t *frame,
+			 uint32_t width, uint32_t height)
 	{
 		if (!iris_effect)
 			return;
@@ -473,7 +486,7 @@ private:
 		for (uint32_t i = 0; i < count; i++) {
 			vec3_set(&data->points[i], triangles[i].position.x, triangles[i].position.y, 0);
 			vec2_set(&iris[i], triangles[i].iris.x, triangles[i].iris.y);
-			vec2_set(&strength[i], triangles[i].tint, triangles[i].glow);
+			vec2_set(&strength[i], triangles[i].tint * visibility, triangles[i].glow * visibility);
 		}
 		gs_vertexbuffer_flush(iris_vertices);
 
@@ -630,6 +643,7 @@ void filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, SETTING_EYE_COLOR_TINT, 0xffd9904a);
 	obs_data_set_default_int(settings, SETTING_EYE_COLOR_INTENSITY, 70);
 	obs_data_set_default_int(settings, SETTING_EYE_GLOW, 0);
+	obs_data_set_default_bool(settings, SETTING_GLASSES, false);
 }
 
 // The lash sliders do nothing with lashes off, so they're greyed out then.
@@ -669,6 +683,8 @@ obs_properties_t *filter_properties(void *)
 	obs_properties_add_int_slider(properties, SETTING_EYE_COLOR_INTENSITY, obs_module_text("EyeColorIntensity"), 0,
 				      100, 1);
 	obs_properties_add_int_slider(properties, SETTING_EYE_GLOW, obs_module_text("EyeGlow"), 0, 100, 1);
+	obs_property_t *glasses = obs_properties_add_bool(properties, SETTING_GLASSES, obs_module_text("Glasses"));
+	obs_property_set_long_description(glasses, obs_module_text("GlassesDescription"));
 	return properties;
 }
 

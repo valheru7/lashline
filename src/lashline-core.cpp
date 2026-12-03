@@ -35,7 +35,7 @@ Look look_from(const LashlineLook &look)
 		look.softness,          look.lashes,
 		look.lash_length_scale, look.lash_thickness_scale,
 		look.eye_color,         look.eye_color_intensity,
-		look.eye_glow};
+		look.eye_glow,          look.glasses};
 }
 
 } // namespace
@@ -48,7 +48,7 @@ LashlineLook lashline_default_look(void)
 		look.softness,          look.lashes,
 		look.lash_length_scale, look.lash_thickness_scale,
 		look.eye_color,         look.eye_color_intensity,
-		look.eye_glow};
+		look.eye_glow,          look.glasses};
 }
 
 LashlineTracker *lashline_tracker_create(const char *detector_model_path, const char *landmark_model_path, char *error,
@@ -95,6 +95,20 @@ int lashline_track_faces_bgra_at(LashlineTracker *tracker, const uint8_t *pixels
 	return int(faces.size());
 }
 
+int lashline_track_faces_with_visibility_bgra_at(LashlineTracker *tracker, const uint8_t *pixels, int width, int height,
+						 int stride, double time_seconds, int max_faces, LashlinePoint *points,
+						 float *visibilities)
+{
+	ImageView image{pixels, width, height, stride, PixelOrder::BGRA};
+	std::vector<TrackedFace> faces = tracker->tracker.track_faces(image, max_faces, time_seconds);
+	Point *out = reinterpret_cast<Point *>(points);
+	for (size_t i = 0; i < faces.size(); i++) {
+		out = std::copy(faces[i].points.begin(), faces[i].points.end(), out);
+		visibilities[i] = faces[i].visibility;
+	}
+	return int(faces.size());
+}
+
 void lashline_tracker_reset(LashlineTracker *tracker)
 {
 	tracker->tracker.reset();
@@ -103,6 +117,11 @@ void lashline_tracker_reset(LashlineTracker *tracker)
 void lashline_tracker_set_smoothing(LashlineTracker *tracker, bool enabled)
 {
 	tracker->tracker.set_smoothing(enabled);
+}
+
+void lashline_tracker_set_lid_snapping(LashlineTracker *tracker, bool enabled)
+{
+	tracker->tracker.set_lid_snapping(enabled);
 }
 
 size_t lashline_liner_triangles(const LashlinePoint *points, const LashlineLook *look, LashlineVertex *vertices,
