@@ -1,6 +1,7 @@
 // Checks of the face tracker's parts that don't need the face models: following a face's
-// presence score (holding a lost face, fading it out and back in) and snapping the upper lids
-// onto the lash line, on made-up scores and small drawn images:
+// presence score (holding a lost face, fading it out and back in), snapping the upper lids onto
+// the lash line, and where it looks for faces too small to find in the whole frame, on made-up
+// scores, small drawn images and frame sizes:
 //
 //   cmake --build build-tests --target tracker-test && build-tests/tracker-test
 //
@@ -308,6 +309,30 @@ void a_lid_with_no_lash_line_stays_put()
 	check(same, "a lid with no lash line to snap to stays where the model put it");
 }
 
+bool squares_are(const std::vector<Square> &squares, const std::vector<Square> &expected)
+{
+	if (squares.size() != expected.size())
+		return false;
+	for (size_t i = 0; i < squares.size(); i++)
+		if (squares[i].left != expected[i].left || squares[i].top != expected[i].top ||
+		    squares[i].side != expected[i].side)
+			return false;
+	return true;
+}
+
+void small_faces_are_looked_for_in_zoomed_squares()
+{
+	check(squares_are(zoomed_squares(1920, 1080), {{0, 0, 1080}, {540, 0, 1080}, {840, 0, 1080}}),
+	      "a 16:9 frame is looked at in three frame-tall squares, the last flush with its right edge");
+	check(squares_are(zoomed_squares(640, 480), {{0, 0, 480}, {160, 0, 480}}),
+	      "a 4:3 frame is looked at in two frame-tall squares");
+	check(squares_are(zoomed_squares(1080, 1920), {{0, 0, 1080}, {0, 540, 1080}, {0, 840, 1080}}),
+	      "a portrait frame is looked at in frame-wide squares down it");
+	check(zoomed_squares(480, 480).empty(), "a square frame isn't looked at again at the same zoom");
+	check(zoomed_squares(1920, 0).empty() && zoomed_squares(0, 1080).empty(),
+	      "a frame with no pixels has no squares");
+}
+
 } // namespace
 
 int main()
@@ -322,6 +347,7 @@ int main()
 	the_lid_snaps_onto_a_clean_lash_line();
 	glare_doesnt_pull_the_lid_off();
 	a_lid_with_no_lash_line_stays_put();
+	small_faces_are_looked_for_in_zoomed_squares();
 	if (failures == 0)
 		std::printf("All tracker checks passed.\n");
 	return failures == 0 ? 0 : 1;

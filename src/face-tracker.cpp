@@ -19,6 +19,12 @@ constexpr float MIN_DETECTION_SCORE = 0.5f;
 // at all (around 0.5 to 0.75 in testing, where real faces scored 0.85 and up), so there it has
 // to be surer.
 constexpr float MIN_TURNED_DETECTION_SCORE = 0.8f;
+// The detector (128x128, the short-range model) misses faces smaller than about a tenth of its
+// input: in a 960-pixel-wide frame, a face under about 90 pixels, someone standing a few meters
+// back. So when the whole frame finds nothing, it also looks at squares as tall as the frame
+// (overlapping by half), zoomed to fill its input. Neon signs and lamps score 0.5 to 0.6 there,
+// and the landmark model can take them for faces, so zoomed findings must be surer.
+constexpr float MIN_ZOOMED_DETECTION_SCORE = 0.65f;
 // The region fed to the landmark model is this much larger than the face.
 constexpr float ROI_SCALE = 1.5f;
 constexpr float QUARTER_TURN = 1.5707963f; // radians
@@ -75,6 +81,8 @@ constexpr float GLARE_MIN_CHANNEL = 165.0f;
 // curve alone already follows the lash line; more let the glasses' kinks back in.
 constexpr float SNAP_FIT_TOLERANCE = 0.005f;
 
+} // namespace
+
 // A 2x3 transform: x' = a*x + b*y + c, y' = d*x + e*y + f.
 struct Affine {
 	float a, b, c, d, e, f;
@@ -89,6 +97,8 @@ struct Affine {
 		return {ia, ib, -(ia * c + ib * f), id, ie, -(id * c + ie * f)};
 	}
 };
+
+namespace {
 
 float sigmoid(float x)
 {
@@ -531,6 +541,30 @@ FaceMesh FaceTracker::FollowedFace::smooth(const FaceMesh &points, float face_si
 	return smoothed;
 }
 
+std::vector<Square> zoomed_squares(int width, int height)
+{
+	std::vector<Square> squares;
+	// In a square frame the one square is the whole frame, which the detector has already
+	// looked at at this zoom. A frame with no pixels has no squares (and would never step past
+	// its first one).
+	if (width <= 0 || height <= 0 || width == height)
+		return squares;
+	float side = float(std::min(width, height));
+	float last_left = width - side, last_top = height - side;
+	for (float top = 0;; top += side / 2) {
+		top = std::min(top, last_top);
+		for (float left = 0;; left += side / 2) {
+			left = std::min(left, last_left);
+			squares.push_back({left, top, side});
+			if (left >= last_left)
+				break;
+		}
+		if (top >= last_top)
+			break;
+	}
+	return squares;
+}
+
 // The detector was trained on faces that are roughly upright. A face lying on its side or upside
 // down it often misses, or finds with its eyes swapped: then the landmark model, which only
 // knows upright faces, fits an upright face onto the upside-down one (its upper lids on the
@@ -543,6 +577,12 @@ std::vector<Region> FaceTracker::detect(const ImageView &image)
 	for (int quarter_turns = 0; quarter_turns < 4; quarter_turns++) {
 		std::vector<Detection> turned = detect_turned(image, quarter_turns);
 		found.insert(found.end(), turned.begin(), turned.end());
+	}
+	if (found.empty()) {
+		for (const Square &square : zoomed_squares(image.width, image.height)) {
+			std::vector<Detection> zoomed = detect_in_square(image, square);
+			found.insert(found.end(), zoomed.begin(), zoomed.end());
+		}
 	}
 
 	// Neighboring anchors, and the same face in other turns, fire on the same face, so take the
@@ -557,10 +597,24 @@ std::vector<Region> FaceTracker::detect(const ImageView &image)
 
 std::vector<FaceTracker::Detection> FaceTracker::detect_turned(const ImageView &image, int quarter_turns)
 {
-	static const std::vector<Point> anchors = detector_anchors();
-
 	Affine to_image = image_to_detector(image, quarter_turns).inverse();
 	sample_into(image, to_image, DETECTOR_SIZE, -1.0f, 1.0f, detector_input);
+	// Pixels in the square are the frame's pixels scaled by this much.
+	float scale = float(DETECTOR_SIZE) / std::max(image.width, image.height);
+	return run_detector(to_image, scale, quarter_turns == 0 ? MIN_DETECTION_SCORE : MIN_TURNED_DETECTION_SCORE);
+}
+
+std::vector<FaceTracker::Detection> FaceTracker::detect_in_square(const ImageView &image, const Square &square)
+{
+	float scale = DETECTOR_SIZE / square.side;
+	Affine to_image{1 / scale, 0, square.left, 0, 1 / scale, square.top};
+	sample_into(image, to_image, DETECTOR_SIZE, -1.0f, 1.0f, detector_input);
+	return run_detector(to_image, scale, MIN_ZOOMED_DETECTION_SCORE);
+}
+
+std::vector<FaceTracker::Detection> FaceTracker::run_detector(const Affine &to_image, float scale, float min_score)
+{
+	static const std::vector<Point> anchors = detector_anchors();
 
 	const char *input_names[] = {"input"};
 	const char *output_names[] = {"regressors", "classificators"};
@@ -569,9 +623,6 @@ std::vector<FaceTracker::Detection> FaceTracker::detect_turned(const ImageView &
 	const float *regressors = outputs[0].GetTensorData<float>();
 	const float *scores = outputs[1].GetTensorData<float>();
 
-	// Pixels in the square are the frame's pixels scaled by this much.
-	float scale = float(DETECTOR_SIZE) / std::max(image.width, image.height);
-	float min_score = quarter_turns == 0 ? MIN_DETECTION_SCORE : MIN_TURNED_DETECTION_SCORE;
 	std::vector<Detection> found;
 	for (int index = 0; index < DETECTOR_ANCHOR_COUNT; index++) {
 		float score = sigmoid(scores[index]);
@@ -579,8 +630,8 @@ std::vector<FaceTracker::Detection> FaceTracker::detect_turned(const ImageView &
 			continue;
 		const float *raw = regressors + index * DETECTOR_VALUES_PER_ANCHOR;
 		Point anchor = anchors[index];
-		// Detector output is in 128-pixel units relative to the anchor; undo the letterbox and
-		// the turn.
+		// Detector output is in 128-pixel units relative to the anchor; undo the letterbox or
+		// zoom, and the turn.
 		auto in_image = [&](float x, float y) {
 			return to_image.apply({x + anchor.x * DETECTOR_SIZE, y + anchor.y * DETECTOR_SIZE});
 		};

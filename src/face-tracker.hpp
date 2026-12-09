@@ -4,7 +4,9 @@
 // landmark models (converted to ONNX). This is a port of prototype/tracker.py; keep the two
 // in step, since compare_tracker.py checks the Python one against MediaPipe itself.
 //
-// 1. When there's no face yet, the detector (128x128) finds one in the whole frame.
+// 1. When there's no face yet, the detector (128x128) finds one in the whole frame. If it finds
+//    none there, it looks again in frame-tall squares zoomed to fill its input, for faces too
+//    small to find in the whole frame (someone a few meters back).
 // 2. The face's region is cut out, rotated upright using the eyes, and fed to the landmark
 //    model (256x256). The detector only knows faces that are roughly upright, so it also
 //    looks at the frame turned each quarter turn, for faces on their side or upside down.
@@ -27,7 +29,8 @@
 // track_all() follows several faces the same way, one region each, and also runs the
 // detector every few frames while it has room for more, to pick up someone stepping in.
 // (The Python prototype only does one face, doesn't snap or smooth, and only looks for faces
-// in the frame as it is: compare it with snapping and smoothing off, on upright faces.)
+// in the whole frame as it is: compare it with snapping and smoothing off, on upright faces
+// that fill enough of the frame to be found without zooming.)
 
 #include "one-euro-filter.hpp"
 #include "onnx-runtime.hpp"
@@ -39,6 +42,8 @@
 #include <vector>
 
 namespace eyeliner {
+
+struct Affine;
 
 struct Point {
 	float x = 0;
@@ -109,6 +114,19 @@ struct FacePresence {
 // above). FaceTracker does this itself; it's here on its own so it can be tested.
 void snap_upper_lids(FaceMesh &points, const ImageView &image);
 
+// A square part of a frame, in image pixels.
+struct Square {
+	float left = 0;
+	float top = 0;
+	float side = 0;
+};
+
+// The squares of a `width` by `height` frame that the detector looks at zoomed in when it finds
+// no face in the whole frame: as tall as the frame (as wide, in a portrait frame), overlapping
+// by half, the last one flush with the frame's far edge. None in a square or empty frame.
+// FaceTracker does this itself; it's here on its own so it can be tested.
+std::vector<Square> zoomed_squares(int width, int height);
+
 class FaceTracker {
 public:
 	// Throws Ort::Exception when the models can't be loaded.
@@ -172,6 +190,12 @@ private:
 	// turns, as regions of the frame as it is. A face can be found by several neighboring
 	// anchors.
 	std::vector<Detection> detect_turned(const ImageView &image, int quarter_turns);
+	// The detector's confident findings in a square of the frame, zoomed to fill its input, for
+	// faces too small to find in the whole frame.
+	std::vector<Detection> detect_in_square(const ImageView &image, const Square &square);
+	// Runs the detector on its input (already sampled) and keeps findings of at least
+	// `min_score`, mapped back to the frame by `to_image` (`scale`: frame pixels to input pixels).
+	std::vector<Detection> run_detector(const Affine &to_image, float scale, float min_score);
 	struct Landmarks {
 		FaceMesh points;
 		float presence; // the model's confidence that there's a face in the region, 0 to 1
