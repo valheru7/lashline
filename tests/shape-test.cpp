@@ -279,7 +279,7 @@ void the_tint_stays_between_the_lids()
 	check(strongest_tint(vertices) > 0.99f, "inside the lids, the tint is at full strength");
 }
 
-// A blink: the tint fades out as the eye closes, the same as the liner.
+// A blink: the tint fades out as the eye closes, since a closed eye shows no iris.
 void the_tint_fades_as_the_eye_closes()
 {
 	// Openness is the lids' gap at the middle over the eye's width: LID_ARCH + lower_arch.
@@ -405,6 +405,45 @@ void glasses_mode_draws_a_thicker_liner_and_darker_wing()
 	check(glasses_wing > plain_wing + 0.05f && glasses_wing < 1, "glasses mode's wing is more opaque");
 }
 
+// Closed eyes and blinks: real liner and lashes don't go anywhere, so neither do the drawn ones.
+// The liner stays on at full strength, and the lashes fold down over the cheek instead of
+// standing up off the lid.
+void a_closed_eye_keeps_its_liner_and_lashes()
+{
+	FaceMesh face = straight_on_face();
+	Look look;
+	look.softness = 0;
+	const float lid_middle = face[159].y; // the upper lid's middle, LID_ARCH above the corners
+	const std::vector<Vertex> open_lashes = right_eye_lashes(face, look);
+	// The lower lids come up to just below the upper lids' middles: about 1% of the eye's width
+	// apart, as on a closed eye.
+	face[145].y = lid_middle + 0.01f * EYE_WIDTH;
+	face[374].y = face[386].y + 0.01f * EYE_WIDTH;
+
+	look.lashes = false;
+	const std::vector<Vertex> liner = eyeliner_triangles(face, look);
+	float strongest = 0;
+	for (const Vertex &vertex : liner)
+		strongest = std::max(strongest, vertex.alpha);
+	check(!liner.empty() && strongest > 0.99f, "a closed eye keeps its liner at full strength");
+
+	look.lashes = true;
+	const std::vector<Vertex> closed_lashes = right_eye_lashes(face, look);
+	check(closed_lashes.size() == open_lashes.size(), "a closed eye keeps all its lashes");
+	// The outer lashes' roots are near the corner, well below the lid's middle, so even open
+	// lashes reach below it; folded ones reach much further down.
+	auto lowest = [](const std::vector<Vertex> &vertices) {
+		float y = -INFINITY;
+		for (const Vertex &vertex : vertices)
+			y = std::max(y, vertex.position.y);
+		return y;
+	};
+	check(lowest(closed_lashes) > lowest(open_lashes) + 0.1f * EYE_WIDTH,
+	      "a closed eye's lashes hang down below the lid");
+	check(reach(closed_lashes) < reach(open_lashes) - 0.05f * EYE_WIDTH,
+	      "a closed eye's lashes don't stand up off the lid");
+}
+
 } // namespace
 
 int main()
@@ -417,6 +456,7 @@ int main()
 	the_tint_fades_as_the_eye_closes();
 	glow_reaches_just_past_the_iris();
 	glasses_mode_draws_a_thicker_liner_and_darker_wing();
+	a_closed_eye_keeps_its_liner_and_lashes();
 	if (failures == 0)
 		std::printf("All shape checks passed.\n");
 	return failures == 0 ? 0 : 1;

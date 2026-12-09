@@ -87,22 +87,23 @@ constexpr float LINER_CORNER_FADE_START = 0.11f;
 constexpr float LINER_CORNER_FADE_END = 0.03f;
 constexpr float NOSE_EDGE_SOFTNESS = 0.08f;
 // The middle of each eye's upper and lower lid, for how open the eye is: the gap between them
-// in eye widths, 0.2 to 0.45 open, about 0.1 looking down and under 0.05 closed. The mesh's
-// guess for a closing lid runs straighter than the real one, so anything drawn on it sits off
-// the lid like a strip lash peeling away. Closed, real lashes also point down over the cheek,
-// and drawn ones standing up out of the lid look like spikes. So as the eye closes the lashes
-// fade and the wing shrinks, then the liner fades too; a blink is quick enough that it isn't
-// missed.
+// in eye widths, 0.2 to 0.45 open, about 0.1 looking down and under 0.05 closed. Real liner and
+// lashes don't go anywhere when the eyes close, so the liner and its wing stay on through
+// blinks and closed eyes. They follow the lid line snapped to the lash line (face-tracker.cpp)
+// where the snap applies; with it off (glasses mode) or where it finds no clear lash line, they
+// follow the mesh's own guess for the closing lid, which runs a little straighter. Closed,
+// real lashes point down over the cheek, and drawn ones standing up out of the lid look like
+// spikes, so as the eye closes from LASH_FOLD_START to _END the lashes fold down, turning about
+// their roots. Only the iris fades as the eye closes (from IRIS_OPEN_FADE_START to _END),
+// since a closed eye shows none of it.
 constexpr int RIGHT_LID_TOP = 159;
 constexpr int RIGHT_LID_BOTTOM = 145;
 constexpr int LEFT_LID_TOP = 386;
 constexpr int LEFT_LID_BOTTOM = 374;
-constexpr float LASH_OPEN_FADE_START = 0.15f;
-constexpr float LASH_OPEN_FADE_END = 0.06f;
-constexpr float WING_OPEN_FADE_START = 0.15f;
-constexpr float WING_OPEN_FADE_END = 0.06f;
-constexpr float LINER_OPEN_FADE_START = 0.08f;
-constexpr float LINER_OPEN_FADE_END = 0.03f;
+constexpr float LASH_FOLD_START = 0.1f;
+constexpr float LASH_FOLD_END = 0.04f;
+constexpr float IRIS_OPEN_FADE_START = 0.08f;
+constexpr float IRIS_OPEN_FADE_END = 0.03f;
 
 // The lower lids, inner corner to outer corner. With the upper lids, they outline the part of
 // each eye that shows, which is all of the iris that gets tinted.
@@ -303,11 +304,10 @@ void add_stroke(const std::vector<Section> &sections, float feather, float low_f
 }
 
 // The wing's sections, from its base at the outer corner to its tip; none with no wing.
-// `wing_scale` shrinks the wing from its full length (1) to nothing (0).
-std::vector<Section> wing_sections(const LidCurve &lid, const Look &look, float wing_scale)
+std::vector<Section> wing_sections(const LidCurve &lid, const Look &look)
 {
 	std::vector<Section> sections;
-	float wing_length = look.wing_length * wing_scale;
+	float wing_length = look.wing_length;
 	if (!(wing_length > 0))
 		return sections;
 
@@ -323,10 +323,8 @@ std::vector<Section> wing_sections(const LidCurve &lid, const Look &look, float 
 	Point across{-direction.y, direction.x};
 	if (dot(across, lid.axis_up) < 0)
 		across = across * -1;
-	// The base narrows with the wing too, so a shrinking wing doesn't leave a full-size
-	// wedge at the corner that then vanishes all at once.
 	Section base{corner - across * (BELOW_LASH_LINE * lid.eye_width),
-		     corner + across * (look.outer_thickness * wing_scale * lid.eye_width)};
+		     corner + across * (look.outer_thickness * lid.eye_width)};
 	for (int i = 0; i <= WING_SAMPLES; i++) {
 		float t = float(i) / WING_SAMPLES;
 		sections.push_back({lerp(base.low, tip, t), lerp(base.high, tip, t)});
@@ -334,8 +332,8 @@ std::vector<Section> wing_sections(const LidCurve &lid, const Look &look, float 
 	return sections;
 }
 
-// The liner along the lid, then its wing. `wing_scale` is as for wing_sections().
-std::vector<Section> liner_sections(const LidCurve &lid, const Look &look, float wing_scale)
+// The liner along the lid, then its wing.
+std::vector<Section> liner_sections(const LidCurve &lid, const Look &look)
 {
 	std::vector<Section> sections;
 	size_t count = lid.points.size();
@@ -350,7 +348,7 @@ std::vector<Section> liner_sections(const LidCurve &lid, const Look &look, float
 				    fade(t, INNER_CORNER_FADE, 0.0f)});
 	}
 
-	std::vector<Section> wing = wing_sections(lid, look, wing_scale);
+	std::vector<Section> wing = wing_sections(lid, look);
 	sections.insert(sections.end(), wing.begin(), wing.end());
 	return sections;
 }
@@ -360,7 +358,9 @@ std::vector<Section> liner_sections(const LidCurve &lid, const Look &look, float
 // as a strip lash, so each lash here tapers and fades toward its tip and varies a little from
 // its neighbours. All-fine lashes read as too thin, though, so they're a mix: a bolder lash every
 // few, with finer ones between, the fine ones alternating long and short so they layer.
-std::vector<std::vector<Section>> lash_strokes(const LidCurve &lid, const Look &look)
+// `fold` turns the lashes from standing up off the lid (0) to hanging down over the cheek (1),
+// as on a closed eye.
+std::vector<std::vector<Section>> lash_strokes(const LidCurve &lid, const Look &look, float fold)
 {
 	std::vector<std::vector<Section>> lashes;
 	for (int i = 0; i < LASH_COUNT; i++) {
@@ -372,11 +372,16 @@ std::vector<std::vector<Section>> lash_strokes(const LidCurve &lid, const Look &
 		float position = t * (lid.points.size() - 1);
 		size_t index = std::min(size_t(position), lid.points.size() - 2);
 		Point root = lerp(lid.points[index], lid.points[index + 1], position - index);
-		// Directions come from the eye's line, not the lid's local curve, which turns down
-		// into the outer corner and would point the outer lashes down with it.
-		Point up = lid.axis_up, along = lid.axis;
 		// Lashes near the middle point up; toward the outer corner they sweep outward.
 		float sweep = (5 + 45 * progress + variation.sweep_degrees) * PI / 180;
+		// Directions come from the eye's line, not the lid's local curve, which turns down
+		// into the outer corner and would point the outer lashes down with it. Folding turns
+		// the whole lash outward and down about its root, until it points as far below the
+		// eye's line as it stood above it. It turns as one piece, so it keeps its width all the
+		// way round instead of thinning to nothing halfway.
+		float folded = fold * (PI - 2 * sweep);
+		Point up = turn(lid.axis_up, lid.axis, folded);
+		Point along = turn(lid.axis, lid.axis_up * -1, folded);
 		bool bold = i % LASH_BOLD_EVERY == 0;
 		float layer = bold ? LASH_BOLD_LENGTH : (i % 2 == 0 ? 1.0f : LASH_SHORT_LAYER);
 		float lash_length = (0.08f + 0.12f * std::pow(progress, 0.8f)) * layer * variation.length *
@@ -460,13 +465,12 @@ EyeVisibility eye_visibility(const FaceMesh &face, const LidCurve &lid, bool lef
 	return eye;
 }
 
-// Once the nose closes in on an eye's inner corner, its mesh points are guesses, and a closing
-// lid's are too; the liner fades out then.
+// Once the nose closes in on an eye's inner corner, its mesh points are guesses; the liner
+// fades out then. It stays on a closed eye (see LASH_FOLD_START).
 float liner_opacity(const EyeVisibility &eye)
 {
 	return fade(eye.width_ratio, LINER_FADE_START, LINER_FADE_END) *
-	       fade(eye.corner_clearance, LINER_CORNER_FADE_START, LINER_CORNER_FADE_END) *
-	       fade(eye.openness, LINER_OPEN_FADE_START, LINER_OPEN_FADE_END);
+	       fade(eye.corner_clearance, LINER_CORNER_FADE_START, LINER_CORNER_FADE_END);
 }
 
 // The part of the eye that shows: the smoothed upper lid from the inner to the outer corner,
@@ -621,21 +625,20 @@ std::vector<Vertex> eyeliner_triangles(const FaceMesh &face, const Look &chosen_
 
 		// The lashes, which stick out furthest, fade first, then the liner.
 		const EyeVisibility eye = eye_visibility(face, lid, left_eye, widest, nose);
-		float wing_scale = fade(eye.openness, WING_OPEN_FADE_START, WING_OPEN_FADE_END);
 		if (float opacity = liner_opacity(eye); opacity > 0) {
-			add_stroke(liner_sections(lid, look, wing_scale), feather,
-				   feather + LASH_SIDE_SOFTNESS * lid.eye_width, opacity, triangles);
+			add_stroke(liner_sections(lid, look), feather, feather + LASH_SIDE_SOFTNESS * lid.eye_width,
+				   opacity, triangles);
 			// Glasses: the wing again over itself, so it builds up darker in the liner's own
 			// color.
-			std::vector<Section> wing = wing_sections(lid, look, wing_scale);
+			std::vector<Section> wing = wing_sections(lid, look);
 			if (look.glasses && !wing.empty())
 				add_stroke(wing, feather, feather, opacity * GLASSES_WING_BOOST, triangles);
 		}
 		float lash_opacity = fade(eye.width_ratio, LASH_FADE_START, LASH_FADE_END) *
-				     fade(eye.corner_clearance, LASH_CORNER_FADE_START, LASH_CORNER_FADE_END) *
-				     fade(eye.openness, LASH_OPEN_FADE_START, LASH_OPEN_FADE_END);
+				     fade(eye.corner_clearance, LASH_CORNER_FADE_START, LASH_CORNER_FADE_END);
+		const float fold = 1 - fade(eye.openness, LASH_FOLD_START, LASH_FOLD_END);
 		if (look.lashes && lash_opacity > 0)
-			for (const auto &lash : lash_strokes(lid, look))
+			for (const auto &lash : lash_strokes(lid, look, fold))
 				// A lash only a pixel or two wide with a hard edge shimmers as it moves across
 				// pixels and shows every bit of the tracker's wobble, so lashes keep a soft fringe
 				// of at least a pixel and a half.
@@ -661,9 +664,11 @@ std::vector<IrisVertex> iris_triangles(const FaceMesh &face, const Look &look)
 	const NoseLine nose(face);
 	for (const LidCurve &lid : lids) {
 		const bool left_eye = &lid == &lids[1];
-		// The iris comes and goes with the liner: it fades on blinks, on the far eye in a turn,
-		// and as the nose closes in, for the same reasons.
-		const float visibility = liner_opacity(eye_visibility(face, lid, left_eye, widest, nose));
+		// The iris comes and goes with the liner on the far eye in a turn and as the nose
+		// closes in, for the same reasons, and fades on blinks, when there's no iris to see.
+		const EyeVisibility eye = eye_visibility(face, lid, left_eye, widest, nose);
+		const float visibility =
+			liner_opacity(eye) * fade(eye.openness, IRIS_OPEN_FADE_START, IRIS_OPEN_FADE_END);
 		const float tint = std::clamp(look.eye_color_intensity, 0.0f, 1.0f) * visibility;
 		const float glow = std::clamp(look.eye_glow, 0.0f, 1.0f) * visibility;
 		if (!(tint > 0 || glow > 0)) // also skips NaN, as the liner's check does
