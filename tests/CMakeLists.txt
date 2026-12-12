@@ -35,3 +35,9 @@ add_executable(tracker-test tracker-test.cpp ../src/face-tracker.cpp ../src/one-
 target_include_directories(tracker-test PRIVATE ../src "${ONNXRUNTIME_DIR}/include")
 target_link_libraries(tracker-test PRIVATE ${CMAKE_DL_LIBS})
 add_test(NAME tracker COMMAND tracker-test)
+
+# Checks of how the filter tells a break in the video (filter off, source hidden) from skipped
+# frames; header only.
+add_executable(video-gap-test video-gap-test.cpp)
+target_include_directories(video-gap-test PRIVATE ../src)
+add_test(NAME video-gap COMMAND video-gap-test)

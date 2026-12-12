@@ -16,6 +16,7 @@
 
 #include "eyeliner-shape.hpp"
 #include "face-tracker.hpp"
+#include "video-gap.hpp"
 
 #include <obs-module.h>
 #include <plugin-support.h>
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 
 using namespace eyeliner;
 
@@ -123,6 +125,19 @@ public:
 	// Takes effect from the next frame tracked.
 	void set_lid_snapping(bool enabled) { lid_snapping = enabled; }
 
+	// Starts over from `first_frame_id` after a break in the video: frames before it that are
+	// still queued are dropped and their results forgotten, so the liner isn't drawn where the
+	// face was before the break, and the tracker forgets the face (its smoothing and fade) before
+	// the next frame, so the face is found afresh and fades in.
+	void restart(uint64_t first_frame_id)
+	{
+		std::lock_guard lock(mutex);
+		queue.clear();
+		results.fill(TrackingResult{});
+		oldest_frame_id = first_frame_id;
+		reset_pending = true;
+	}
+
 	// The result for `frame_id`, or if that frame wasn't tracked, for the newest frame before it.
 	TrackingResult result_for(uint64_t frame_id)
 	{
@@ -148,6 +163,7 @@ private:
 		std::unique_ptr<FaceTracker> tracker = load_tracker();
 		while (true) {
 			Frame frame;
+			bool reset = false;
 			{
 				std::unique_lock lock(mutex);
 				wake.wait(lock, [this] { return stopping || !queue.empty(); });
@@ -155,9 +171,13 @@ private:
 					return;
 				frame = std::move(queue.front());
 				queue.pop_front();
+				reset = std::exchange(reset_pending, false);
 			}
 			if (!tracker)
 				continue;
+			// The tracker is only used on this thread, so restart() leaves the reset to it.
+			if (reset)
+				tracker->reset();
 
 			std::vector<TrackedFace> faces;
 			try {
@@ -169,6 +189,9 @@ private:
 				obs_log(LOG_ERROR, "Face tracking failed: %s", error.what());
 			}
 			std::lock_guard lock(mutex);
+			// A frame from before a restart that was already being tracked when it came.
+			if (frame.id < oldest_frame_id)
+				continue;
 			TrackingResult &slot = results[frame.id % RESULT_HISTORY];
 			slot.frame_id = frame.id;
 			slot.face = faces.empty()
@@ -213,7 +236,9 @@ private:
 	std::atomic<bool> lid_snapping = true;
 	std::deque<Frame> queue;
 	std::array<TrackingResult, RESULT_HISTORY> results;
-	std::thread thread; // last, so it starts after everything it uses exists
+	uint64_t oldest_frame_id = 0; // results for frames before this are thrown away (see restart())
+	bool reset_pending = false;   // the tracker forgets its faces before the next frame
+	std::thread thread;           // last, so it starts after everything it uses exists
 };
 
 struct Settings {
@@ -304,14 +329,18 @@ public:
 		uint64_t video_time = obs_get_video_frame_time();
 		const bool new_frame = video_time != last_video_time;
 		if (new_frame) {
+			if (video_had_break(last_video_time, video_time, video_output_get_frame_time(obs_get_video())))
+				start_over();
 			last_video_time = video_time;
 			capture_frame(target, width, height, video_time);
 		}
 
 		uint64_t shown_id = latest_frame_id > display_delay ? latest_frame_id - display_delay : 1;
+		// Just started (or started over): nothing that old yet, so the oldest frame there is. Not
+		// the newest, or the video would step back a frame once the older ones were there.
+		while (slots[shown_id % FRAME_SLOTS].frame_id != shown_id && shown_id < latest_frame_id)
+			shown_id++;
 		const FrameSlot *shown = &slots[shown_id % FRAME_SLOTS];
-		if (shown->frame_id != shown_id) // just started: nothing that old yet
-			shown = &slots[latest_frame_id % FRAME_SLOTS];
 		gs_texture_t *texture = gs_texrender_get_texture(shown->texture);
 		if (!texture) {
 			obs_source_skip_video_filter(context);
@@ -347,6 +376,24 @@ public:
 	}
 
 private:
+	// After a break in the video (the filter was off, or its source hidden or in a scene that
+	// wasn't showing), the frames held back are from before it. Showing them would flash the
+	// old picture with the liner where the face was then, so they're forgotten and the filter
+	// runs as if just added: the newest frame is shown until older ones are captured again.
+	void start_over()
+	{
+		for (FrameSlot &slot : slots)
+			slot.frame_id = 0;
+		stage_frame_id = 0; // its read-back copy is from before the break too
+		tracker.restart(latest_frame_id + 1);
+		// How late the tracker was before the break says little about now (the computer may be
+		// busy with other things), so the hold-back starts from the beginning too.
+		display_delay = DISPLAY_DELAY;
+		frames_counted = 0;
+		late_frames = 0;
+		first_window = true;
+	}
+
 	// Counts the frames drawn with an older frame's points (see LATE_LIMIT) and holds the video
 	// back one more frame when there are too many.
 	void keep_up_with_tracker(uint64_t shown_id, uint64_t tracked_id)
